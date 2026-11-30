@@ -6,6 +6,7 @@ import os
 import tempfile
 import traceback
 import dataclasses
+from collections import Counter
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs
 import zipfile
@@ -33,6 +34,7 @@ from reportlab.platypus import (  # pyright: ignore[reportMissingModuleSource]
 from auth import get_supabase, init_db, create_user, authenticate_user, verify_email_token, resend_verification
 from email_utils import send_verification_email
 from apk_analyzer import analyze_apk, extract_apks_from_zip, run_deep_bytecode_analysis, DANGEROUS_PERMISSIONS
+from hardcoded_secret_scan import is_hardcoded_secret, scan_hardcoded_secrets
 import store_ui
 import theme
 from store_inspector import (
@@ -923,9 +925,7 @@ def shannon_entropy(data: bytes) -> float:
     import math
     if not data:
         return 0.0
-    counts = [0] * 256
-    for b in data:
-        counts[b] += 1
+    counts = Counter(data).values()
     n = len(data)
     return -sum((c / n) * math.log2(c / n) for c in counts if c)
 
@@ -939,7 +939,9 @@ def compute_entropy_report(path: str, top: int = 15):
                 if info.is_dir() or info.file_size < 1024:
                     continue
                 with z.open(info) as fh:
-                    data = fh.read(2_000_000)  # cap per-file read for speed
+                    # This is a heat-check estimate, not a full-file forensic
+                    # measurement. A bounded sample keeps large apps responsive.
+                    data = fh.read(64 * 1024)
                 rows.append({"file": info.filename, "size_kb": round(info.file_size / 1024, 1),
                              "entropy": round(shannon_entropy(data), 3)})
     except Exception:
@@ -1066,6 +1068,45 @@ def render_results(scan, authed):
     """Tabbed workspace: Overview / Findings / Component Map / Dependency SCA / Entropy / Reports."""
     result = scan["result"]
     n = len(result.findings) if scan else 0
+    credentials = scan.get("credentials")
+    if credentials is None:
+        credentials = result.ranked_credentials() if hasattr(result, "ranked_credentials") else []
+    all_secret_candidates = scan.get("all_secret_candidates", credentials)
+    regular_findings = []
+    for finding in result.ranked_findings():
+        if finding.category == "Hardcoded Credentials":
+            continue
+        severity = str(finding.severity).lower()
+        title = str(finding.title).lower()
+        is_priority_issue = severity in {"high", "medium"}
+        is_app_attack_surface = (
+            finding.category == "Attack surface"
+            and "app package" in title
+        )
+        is_source_sink_candidate = (
+            finding.category == "Exported component analysis"
+            and "source-to-sink candidate" in title
+        )
+        if is_priority_issue or is_app_attack_surface or is_source_sink_candidate:
+            regular_findings.append(finding)
+    configuration_identifiers = scan.get("configuration_identifiers")
+    if configuration_identifiers is None:
+        configuration_identifiers = [
+            item for item in getattr(result, "credentials", [])
+            if item.get("type") in {
+                "Google OAuth client ID", "Firebase app ID",
+                "Firebase Realtime Database URL",
+            }
+        ]
+    show_all_findings = st.session_state.get("show_all_findings", False)
+    findings_to_show = result.ranked_findings() if show_all_findings else regular_findings
+    hardcoded_tab_items = list(credentials)
+    known_values = {(item.get("type"), item.get("value")) for item in hardcoded_tab_items}
+    for item in configuration_identifiers:
+        identity = (item.get("type"), item.get("value"))
+        if identity not in known_values:
+            hardcoded_tab_items.append(item)
+            known_values.add(identity)
     sev = {s: sum(1 for f in result.findings if f.severity == s) for s in ["high", "medium", "low", "info"]}
     col = {"High": "#DC2626", "Medium": "#F59E0B", "Low": "#16A34A"}.get(result.risk_level, "#0D9488")
     # The ring represents the risk band, not a capped numeric score scale.
@@ -1081,7 +1122,8 @@ def render_results(scan, authed):
         f'<div class="sevbar">{seg}</div>'
         f'<div class="mas-sub">🔴 {sev["high"]} high &nbsp; 🟠 {sev["medium"]} medium &nbsp; 🟡 {sev["low"]} low &nbsp; 🔵 {sev["info"]} info</div></div></div>',
         unsafe_allow_html=True)
-    tabs = st.tabs(["📈 Overview", f"🛡 Findings List ({n})", "🧩 Component Map", "📦 Dependency SCA",
+    tabs = st.tabs(["📈 Overview", f"🛡 Findings List ({len(findings_to_show)})",
+                    f"🔑 Hardcoded Secrets ({len(hardcoded_tab_items)})", "🧩 Component Map", "📦 Dependency SCA",
                     "🔢 Shannon Entropy", "📄 Reports & Export 🔒 Auth Req" if not authed else "📄 Reports & Export"])
 
     with tabs[0]:
@@ -1108,9 +1150,25 @@ def render_results(scan, authed):
                 st.markdown(f"🔴 **{short}** — {DANGEROUS_PERMISSIONS[p]}" if p in DANGEROUS_PERMISSIONS else f"⚪ {short}")
 
     with tabs[1]:
-        if not result.findings:
-            st.success("No issues flagged.")
-        for f in result.ranked_findings():
+        show_all_findings = st.checkbox(
+            f"Show all {n} findings, including low/info",
+            key="show_all_findings",
+        )
+        findings_to_show = result.ranked_findings() if show_all_findings else regular_findings
+        if show_all_findings:
+            st.caption(
+                "Showing all findings, including lower-priority matches and hardcoded credential findings. "
+                "Credential details are also available in the Hardcoded Secrets tab; review evidence before "
+                "treating any lead as a vulnerability."
+            )
+        elif not regular_findings:
+            st.success("No priority researcher findings were identified.")
+        else:
+            st.caption(
+                f"Showing {len(regular_findings)} priority items; {n - len(regular_findings)} lower-priority "
+                "or credential findings are hidden. Enable the option above to show all findings."
+            )
+        for f in findings_to_show:
             with st.expander(f"{SEVERITY_COLOR.get(f.severity, '')} [{f.priority_score}] {f.category}: {f.title}"):
                 if f.category == "Hardcoded Credentials" or "candidate" in f.title.lower() or f.confidence == "heuristic":
                     st.caption(f"Candidate/manual review • Evidence confidence: {f.confidence}")
@@ -1121,6 +1179,39 @@ def render_results(scan, authed):
                     st.json(f.evidence)
 
     with tabs[2]:
+        # Keep this tab focused on recognized secret formats and explicit,
+        # high-confidence credential fields. Opaque DEX entropy guesses stay out.
+        if not hardcoded_tab_items:
+            st.success("No validated hardcoded secret patterns or app configuration identifiers were found.")
+        else:
+            apk_count = scan.get("apk_count", 1)
+            st.caption(
+                f"Recognized secret formats and app configuration identifiers from {apk_count} APK file(s). "
+                "Opaque DEX strings are excluded; configuration identifiers are not credentials by themselves."
+            )
+            for credential in hardcoded_tab_items:
+                label = html.escape(str(credential.get("type") or "Credential candidate"))
+                source = html.escape(str(credential.get("source") or "Unknown APK location"))
+                severity = str(credential.get("severity") or "medium").upper()
+                with st.expander(f"{SEVERITY_COLOR.get(severity.lower(), '')} [{severity}] {label} — {source}"):
+                    st.caption(f"Evidence confidence: {credential.get('confidence', 'unknown')}")
+                    if credential.get("type") == "Google OAuth client ID":
+                        st.caption("Assessment: Client identifier; not a client secret.")
+                    elif credential.get("type") == "Firebase app ID":
+                        st.caption("Assessment: Firebase application identifier.")
+                    elif credential.get("type") == "Firebase Realtime Database URL":
+                        st.caption("Assessment: Project endpoint; access depends on its database rules.")
+                    elif credential.get("type") == "Google API key":
+                        st.caption("Assessment: Key-shaped candidate; check its API restrictions.")
+                    if credential.get("key"):
+                        st.markdown(f"**Key:** `{html.escape(str(credential['key']))}`")
+                    st.markdown("**Detected value**")
+                    st.code(str(credential.get("value") or ""), language=None)
+                    if credential.get("detail"):
+                        st.write(credential["detail"])
+                    if credential.get("evidence"):
+                        st.json(credential["evidence"])
+    with tabs[3]:
         comps = result.exported_components
         app_owned = sum(1 for comp in comps if comp.get("ownership") == "app-package")
         outside_package = sum(1 for comp in comps if comp.get("ownership") == "outside-app-package")
@@ -1142,7 +1233,7 @@ def render_results(scan, authed):
                 st.write(sorted(set(result.urls_found))[:50])
                 st.write(sorted(set(result.ips_found))[:50])
 
-    with tabs[3]:
+    with tabs[4]:
         st.caption("Bundled native libraries inventoried from the APK (inventory only — native code is not disassembled).")
         if result.native_libs:
             st.dataframe(result.native_libs, use_container_width=True, hide_index=True)
@@ -1152,7 +1243,7 @@ def render_results(scan, authed):
         for f in sdk_findings:
             st.markdown(f"{SEVERITY_COLOR.get(f.severity, '')} **{f.title}** — {f.detail}")
 
-    with tabs[4]:
+    with tabs[5]:
         st.caption("Shannon entropy in bits/byte (max 8.0). Values above ~7.2 suggest packed, encrypted or compressed content.")
         rows = scan.get("entropy") or []
         if not rows:
@@ -1164,7 +1255,7 @@ def render_results(scan, authed):
                 f"<b>{r['entropy']:.2f}</b></div><div class='mas-bar'><div style='width:{r['entropy']/8*100:.0f}%;background:{color}'></div></div><div style='height:8px'></div>",
                 unsafe_allow_html=True)
 
-    with tabs[5]:
+    with tabs[6]:
         if not authed:
             st.markdown('<div class="mas-lock"><b>🔒 Sign in to export reports</b><p>Download the full PDF assessment and keep it in your scan history.</p></div>', unsafe_allow_html=True)
             if st.button("Sign In to Access Reports", type="primary", key="lock_signin"):
@@ -1204,18 +1295,94 @@ def run_scan(apk_paths, display_name, deep_scan, user, cleanup_path):
     with st.spinner("Running analysis..."):
         try:
             apk_path = apk_paths[0]
+            all_credentials = []
+            all_secret_candidates = []
+            configuration_identifiers = []
             for apk_path in apk_paths:
                 apk_name = display_name or os.path.basename(apk_path)
                 # The checkbox owns fast/deep selection; never run deep analysis twice.
                 result = analyze_apk(apk_path, apk_name, deep_scan=False)
                 if deep_scan:
                     run_deep_bytecode_analysis(apk_path, result)
-                entropy = compute_entropy_report(apk_path)
-                if user and "id" in user:
-                    save_scan_report(user_id=user["id"], file_name=apk_name, sha256=result.sha256,
-                                     risk_level=result.risk_level, risk_score=result.risk_score,
-                                     findings_count=len(result.findings), report_json=dataclasses.asdict(result))
-                st.session_state["last_scan"] = {"result": result, "name": apk_name, "entropy": entropy}
+                split_name = os.path.basename(apk_path) if len(apk_paths) > 1 else apk_name
+                for credential in result.ranked_credentials():
+                    combined_credential = dict(credential)
+                    combined_credential["source"] = (
+                        f"{split_name} → {credential.get('source') or 'unknown location'}"
+                    )
+                    combined_credential["split_apk"] = split_name
+                    all_credentials.append(combined_credential)
+            # The UI presents one overview, so avoid calculating identical
+            # bundle entropy reports and inserting duplicate history rows per split.
+            entropy = compute_entropy_report(apk_paths[0])
+            if user and "id" in user:
+                save_scan_report(user_id=user["id"], file_name=display_name or os.path.basename(apk_paths[0]),
+                                 sha256=result.sha256, risk_level=result.risk_level,
+                                 risk_score=result.risk_score, findings_count=len(result.findings),
+                                 report_json=dataclasses.asdict(result))
+            st.session_state["last_scan"] = {
+                "result": result, "name": display_name or os.path.basename(apk_paths[0]), "entropy": entropy,
+            }
+            # Add an independent sweep over the original upload. This also
+            # follows embedded APKs inside APKM/APKS files named with .apk.
+            try:
+                extra_scan = scan_hardcoded_secrets(cleanup_path or apk_paths[0], display_name or "")
+                configuration_identifiers = [
+                    item for item in extra_scan["credentials"]
+                    if item.get("type") in {
+                        "Google OAuth client ID", "Firebase app ID",
+                        "Firebase Realtime Database URL",
+                    }
+                ]
+                combined = {}
+                for credential in all_credentials + extra_scan["credentials"]:
+                    if str(credential.get("type") or "").startswith("Opaque high-entropy"):
+                        continue
+                    if credential.get("type") in {
+                        "Google OAuth client ID", "Firebase app ID",
+                        "Firebase Realtime Database URL",
+                    }:
+                        continue
+                    identity = (credential.get("type"), credential.get("value"))
+                    if identity not in combined:
+                        combined[identity] = dict(credential)
+                        continue
+                    existing = combined[identity]
+                    occurrences = existing.setdefault("evidence", {}).setdefault("occurrences", [])
+                    occurrence = {"source": credential.get("source", "")}
+                    if occurrence not in occurrences:
+                        occurrences.append(occurrence)
+                all_secret_candidates = list(combined.values())
+                all_credentials = [
+                    item for item in all_secret_candidates if is_hardcoded_secret(item)
+                ]
+                scanned_apk_count = max(len(apk_paths), extra_scan.get("apk_count", 0))
+            except Exception as extra_error:
+                st.warning(f"Additional hardcoded-secret sweep could not finish: {extra_error}")
+                configuration_identifiers = [
+                    item for item in getattr(result, "credentials", [])
+                    if item.get("type") in {
+                        "Google OAuth client ID", "Firebase app ID",
+                        "Firebase Realtime Database URL",
+                    }
+                ]
+                all_secret_candidates = [
+                    item for item in all_credentials
+                    if not str(item.get("type") or "").startswith("Opaque high-entropy")
+                    and item.get("type") not in {
+                        "Google OAuth client ID", "Firebase app ID",
+                        "Firebase Realtime Database URL",
+                    }
+                ]
+                all_credentials = [
+                    item for item in all_secret_candidates if is_hardcoded_secret(item)
+                ]
+                scanned_apk_count = len(apk_paths)
+            if "last_scan" in st.session_state:
+                st.session_state["last_scan"]["credentials"] = all_credentials
+                st.session_state["last_scan"]["all_secret_candidates"] = all_secret_candidates
+                st.session_state["last_scan"]["apk_count"] = scanned_apk_count
+                st.session_state["last_scan"]["configuration_identifiers"] = configuration_identifiers
         except Exception as e:
             st.error(f"Analysis failed: {e}")
             st.code(traceback.format_exc())

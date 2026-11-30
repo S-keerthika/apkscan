@@ -149,8 +149,50 @@ SECRET_PATTERNS = {
     r"gh[pousr]_[0-9A-Za-z]{20,}": "GitHub token",
     r"github_pat_[0-9A-Za-z_]{22,}": "GitHub fine-grained token",
     r"glpat-[0-9A-Za-z_-]{20,}": "GitLab token",
+    # Common cloud/payment/messaging credentials. Keep provider prefixes and
+    # minimum lengths specific to avoid treating ordinary opaque strings as keys.
+    r"(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}": "Stripe secret/restricted key",
+    r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}": "SendGrid API key",
+    r"SK[0-9a-fA-F]{32}": "Twilio API key",
+    r"key-[0-9a-fA-F]{32}": "Mailgun API key",
+    r"[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{20,}": "Discord bot token",
+    r"[0-9]{6,12}:AA[A-Za-z0-9_-]{30,}": "Telegram bot token",
     r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}": "JWT-like token",
 }
+
+# App configuration identifiers are useful to report during a secret review,
+# but their presence alone does not make them authentication secrets.
+CONFIG_IDENTIFIER_PATTERNS = {
+    r"\b\d{10,}-[A-Za-z0-9_-]{20,}\.apps\.googleusercontent\.com\b": "Google OAuth client ID",
+    r"\b\d{1,3}:\d{6,}:android:[0-9a-f]{8,}\b": "Firebase app ID",
+    r"https?://[A-Za-z0-9-]+\.(?:firebaseio\.com|firebasedatabase\.app)": "Firebase Realtime Database URL",
+}
+
+
+def _compile_labeled_patterns(patterns, byte_patterns=False, flags=0):
+    """Combine labeled regexes so large DEX/native blobs need one pass."""
+    parts = []
+    labels = {}
+    for index, (pattern, label) in enumerate(patterns.items()):
+        group = f"match_{index}"
+        pattern = pattern.encode("ascii") if byte_patterns else pattern
+        parts.append((b"(?P<" + group.encode("ascii") + b">" + pattern + b")")
+                     if byte_patterns else f"(?P<{group}>{pattern})")
+        labels[group] = label
+    separator = b"|" if byte_patterns else "|"
+    return re.compile(separator.join(parts), flags), labels
+
+
+KNOWN_SECRET_REGEX, KNOWN_SECRET_LABELS = _compile_labeled_patterns(SECRET_PATTERNS)
+KNOWN_SECRET_BYTES_REGEX, KNOWN_SECRET_BYTES_LABELS = _compile_labeled_patterns(
+    SECRET_PATTERNS, byte_patterns=True,
+)
+CONFIG_IDENTIFIER_REGEX, CONFIG_IDENTIFIER_LABELS = _compile_labeled_patterns(
+    CONFIG_IDENTIFIER_PATTERNS, flags=re.I,
+)
+CONFIG_IDENTIFIER_BYTES_REGEX, CONFIG_IDENTIFIER_BYTES_LABELS = _compile_labeled_patterns(
+    CONFIG_IDENTIFIER_PATTERNS, byte_patterns=True, flags=re.I,
+)
 
 # ---------------------------------------------------------------------------
 # Deep code-level checks (each maps to one row of a MASVS/PIVAA-style
@@ -326,7 +368,12 @@ CORRELATION_CHECKS = [
      "nothing to do with IMEI) and on bundled Google Play Services classes."),
 ]
 
-
+_STRING_PRESENCE_PARTS = []
+for _pattern_index, (_pattern, *_rest) in enumerate(SUSPICIOUS_CODE_PATTERNS):
+    _STRING_PRESENCE_PARTS.append(f"(?P<suspicious_{_pattern_index}>{_pattern})")
+for _pattern_index, (_pattern, *_rest) in enumerate(DEEP_CODE_CHECKS):
+    _STRING_PRESENCE_PARTS.append(f"(?P<deep_{_pattern_index}>{_pattern})")
+_STRING_PRESENCE_REGEX = re.compile("|".join(_STRING_PRESENCE_PARTS))
 
 
 # ---------------------------------------------------------------------------
@@ -1180,6 +1227,69 @@ def detect_secret_format(value: str):
     return None
 
 
+def _is_sequential_alphabet(value: str) -> bool:
+    """Filter alphabet/test strings that otherwise look highly entropic."""
+    alphabets = (
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+    )
+    for alphabet in alphabets:
+        positions = [alphabet.find(char) for char in value]
+        if any(position < 0 for position in positions):
+            continue
+        if all((b - a) % len(alphabet) == 1 for a, b in zip(positions, positions[1:])):
+            return True
+    return False
+
+
+def _scan_opaque_dex_secret_candidates(strings_blob: str, result: "ScanResult") -> None:
+    """Surface unclassified high-entropy DEX literals for manual review.
+
+    Entropy alone cannot prove a value is a secret. Findings from this pass are
+    deliberately low severity/confidence and exclude known generated strings,
+    sequence fixtures, and formats already reported by stronger detectors.
+    """
+    candidate_re = re.compile(r"^[A-Za-z0-9+/=_-]{32,128}$")
+    seen = set()
+    for line in strings_blob.splitlines():
+        value = line.strip()
+        if value in seen or not candidate_re.fullmatch(value):
+            continue
+        seen.add(value)
+        lower_value = value.lower()
+        if (
+            shannon_entropy(value) < 4.5
+            or _is_sequential_alphabet(value)
+            or _looks_like_human_readable_constant(value)
+            or is_obvious_non_secret(value)
+            or lower_value.startswith(("android.", "androidx.", "com/", "org/", "net/", "javax.", "kotlin."))
+            or ("/" in value and re.fullmatch(r"[A-Za-z0-9_.$/-]+", value))
+        ):
+            continue
+        detected = detect_secret_format(value)
+        if detected and detected not in {"Opaque token-like value", "Base64-like secret", "Hex secret"}:
+            continue
+        result.add_credential(
+            credential_type="Opaque high-entropy DEX value (review candidate)",
+            severity="low",
+            confidence="low",
+            source="DEX string pool",
+            value=value,
+            score=25,
+            detail=(
+                "Unclassified high-entropy literal found in compiled code. It may be a key or "
+                "token, but could also be non-secret application data; inspect its use before "
+                "treating it as a credential."
+            ),
+            evidence={
+                "scope": "all DEX string pools",
+                "entropy": round(shannon_entropy(value), 2),
+                "matched_format": detected or "opaque literal",
+            },
+        )
+
+
 def _looks_like_human_readable_constant(value: str) -> bool:
     """Reject enum/status/error/resource identifiers and generated framework
     strings that can look random enough to a generic entropy detector.
@@ -1556,9 +1666,52 @@ def _scan_text_credentials(text, source, result):
             },
         )
 
+    _scan_configuration_identifiers(text, source, result)
+
+
+def _scan_configuration_identifiers(text, source, result):
+    """Report common Google/Firebase app identifiers separately from secrets."""
+    for match in CONFIG_IDENTIFIER_REGEX.finditer(text):
+        label = next(
+            (CONFIG_IDENTIFIER_LABELS[name] for name, value in match.groupdict().items() if value is not None),
+            "App configuration identifier",
+        )
+        _add_configuration_identifier(match.group(0), label, source, match.start(), result)
+
+
+def _add_configuration_identifier(value, label, source, offset, result):
+    result.add_credential(
+        credential_type=label,
+        severity="info",
+        confidence="high",
+        source=source,
+        value=value,
+        detail=(
+            "App configuration identifier or endpoint. Its presence alone does not "
+            "prove access to protected data; check the associated service settings."
+        ),
+        evidence={"source": source, "offset": offset, "kind": "configuration identifier"},
+    )
+
+
+def _scan_binary_configuration_identifiers(data: bytes, source, result):
+    for match in CONFIG_IDENTIFIER_BYTES_REGEX.finditer(data):
+        label = next(
+            (CONFIG_IDENTIFIER_BYTES_LABELS[name] for name, value in match.groupdict().items() if value is not None),
+            "App configuration identifier",
+        )
+        _add_configuration_identifier(
+            match.group(0).decode("ascii", errors="ignore"), label, source, match.start(), result,
+        )
+
 
 def _scan_binary_secret_patterns(data: bytes, source: str, result: "ScanResult"):
     """Scan printable formats in compiled resource tables and binary assets."""
+    _scan_binary_configuration_identifiers(data, source, result)
+    if source.lower() == "resources.arsc":
+        # Android's compiled resource table may encode string pools as UTF-16.
+        for encoding in ("utf-16le", "utf-16be"):
+            _scan_configuration_identifiers(data.decode(encoding, errors="ignore"), source, result)
     pem_block = re.compile(
         rb"-----BEGIN (?P<kind>(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY)-----"
         rb"\s*[A-Za-z0-9+/=\r\n]{64,}\s*-----END (?P=kind)-----"
@@ -1571,32 +1724,31 @@ def _scan_binary_secret_patterns(data: bytes, source: str, result: "ScanResult")
             detail="Complete PEM private-key block found in an APK entry.",
             evidence={"source": source, "format": "PEM private key", "offset": match.start()},
         )
-    for pattern, label in SECRET_PATTERNS.items():
-        try:
-            rx = re.compile(pattern.encode("ascii"))
-        except (UnicodeEncodeError, re.error):
+    for match in KNOWN_SECRET_BYTES_REGEX.finditer(data):
+        label = next(
+            (KNOWN_SECRET_BYTES_LABELS[name] for name, value in match.groupdict().items() if value is not None),
+            "Credential candidate",
+        )
+        value = match.group(0).decode("ascii", errors="ignore")
+        # Header labels are ubiquitous in crypto libraries; only a complete
+        # PEM block above is a credential finding.
+        if label == "Embedded private key (PEM marker)":
             continue
-        for match in rx.finditer(data):
-            value = match.group(0).decode("ascii", errors="ignore")
-            # Header labels are ubiquitous in crypto libraries; only a complete
-            # PEM block above is a credential finding.
-            if label == "Embedded private key (PEM marker)":
-                continue
-            api_key = label == "Google API key"
-            result.add_credential(
-                credential_type=label,
-                severity="medium" if api_key else "high",
-                confidence="medium" if api_key else "high",
-                source=source,
-                value=value,
-                detail=(
-                    "Google API key identifier found in a compiled/binary APK entry. "
-                    "Impact depends on enabled APIs, quotas, and key restrictions."
-                    if api_key else
-                    "Known credential-shaped value found in a compiled/binary APK entry."
-                ),
-                evidence={"source": source, "format": label, "offset": match.start()},
-            )
+        api_key = label == "Google API key"
+        result.add_credential(
+            credential_type=label,
+            severity="medium" if api_key else "high",
+            confidence="medium" if api_key else "high",
+            source=source,
+            value=value,
+            detail=(
+                "Google API key identifier found in a compiled/binary APK entry. "
+                "Impact depends on enabled APIs, quotas, and key restrictions."
+                if api_key else
+                "Known credential-shaped value found in a compiled/binary APK entry."
+            ),
+            evidence={"source": source, "format": label, "offset": match.start()},
+        )
 
 
 def _scan_apk_resource_credentials(apk_path: str, result: "ScanResult"):
@@ -3649,8 +3801,15 @@ def analyze_apk(path: str, original_filename: str, deep_scan: bool = True) -> Sc
             # confirmed in the deep bytecode phase. This avoids treating the
             # entire DEX string pool as credentials.
 
-            for pattern, severity, desc in SUSPICIOUS_CODE_PATTERNS:
-                if re.search(pattern, strings_blob):
+            matched_presence_patterns = set()
+            for match in _STRING_PRESENCE_REGEX.finditer(strings_blob):
+                if match.lastgroup:
+                    matched_presence_patterns.add(match.lastgroup)
+                if len(matched_presence_patterns) == len(_STRING_PRESENCE_PARTS):
+                    break
+
+            for pattern_index, (pattern, severity, desc) in enumerate(SUSPICIOUS_CODE_PATTERNS):
+                if f"suspicious_{pattern_index}" in matched_presence_patterns:
                     result.add(
                         "Code patterns",
                         severity,
@@ -3669,8 +3828,8 @@ def analyze_apk(path: str, original_filename: str, deep_scan: bool = True) -> Sc
 
             # Deep checklist-style checks (crypto, WebView, storage, SQL, etc.)
             categories_hit = set()
-            for pattern, category, severity, title, detail in DEEP_CODE_CHECKS:
-                if re.search(pattern, strings_blob):
+            for pattern_index, (pattern, category, severity, title, detail) in enumerate(DEEP_CODE_CHECKS):
+                if f"deep_{pattern_index}" in matched_presence_patterns:
                     result.add(
                         category,
                         severity,
@@ -3719,32 +3878,39 @@ def analyze_apk(path: str, original_filename: str, deep_scan: bool = True) -> Sc
 
             # Known credential formats are reported in the dedicated
             # credential section instead of generic Hardcoded data.
-            for pattern, label in SECRET_PATTERNS.items():
-                for match in re.finditer(pattern, strings_blob):
-                    value = match.group(0)
-                    # A header string without its encoded body is not a key.
-                    if label == "Embedded private key (PEM marker)":
-                        continue
-                    is_jwt = label in {"JWT", "JWT-like token"}
-                    result.add_credential(
-                        credential_type=label,
-                        severity="medium" if is_jwt else "high",
-                        confidence="high",
-                        source="DEX string pool",
-                        key="",
-                        value=value,
-                        score=90,
-                        detail=(
-                            "JWT-shaped token found in the compiled DEX. Validate its issuer, scope, and expiry with the owner; token shape alone does not prove it is active."
-                            if is_jwt else
-                            "Known credential-shaped value detected in the compiled DEX string pool. Confirm ownership, scope, restrictions, and whether it is still active."
-                        ),
-                        evidence={
-                            "scope": "all DEX string pools",
-                            "pattern": label,
-                            "matched_format": value[:120],
-                        },
-                    )
+            for match in KNOWN_SECRET_REGEX.finditer(strings_blob):
+                label = next(
+                    (KNOWN_SECRET_LABELS[name] for name, value in match.groupdict().items() if value is not None),
+                    "Credential candidate",
+                )
+                value = match.group(0)
+                # A header string without its encoded body is not a key.
+                if label == "Embedded private key (PEM marker)":
+                    continue
+                is_jwt = label in {"JWT", "JWT-like token"}
+                result.add_credential(
+                    credential_type=label,
+                    severity="medium" if is_jwt else "high",
+                    confidence="high",
+                    source="DEX string pool",
+                    key="",
+                    value=value,
+                    score=90,
+                    detail=(
+                        "JWT-shaped token found in the compiled DEX. Validate its issuer, scope, and expiry with the owner; token shape alone does not prove it is active."
+                        if is_jwt else
+                        "Known credential-shaped value detected in the compiled DEX string pool. Confirm ownership, scope, restrictions, and whether it is still active."
+                    ),
+                    evidence={
+                        "scope": "all DEX string pools",
+                        "pattern": label,
+                        "matched_format": value[:120],
+                    },
+                )
+
+            # These are commonly embedded alongside API keys in Firebase apps.
+            # Report them as informational configuration, not as secret exposure.
+            _scan_configuration_identifiers(strings_blob, "DEX string pool", result)
 
             # Tapjacking: informational nudge since this can't be reliably proven
             # from string search alone (needs per-View layout inspection).
